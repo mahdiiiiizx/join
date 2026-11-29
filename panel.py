@@ -80,6 +80,7 @@ def clear_admin_pending(user_id: int) -> None:
     core.PENDING_FAKE_MEMBERS.pop(user_id, None)
     core.PENDING_GROUP_SET.discard(user_id)
     core.PENDING_DELETE_TIMER_SET.discard(user_id)
+    core.clear_add_flow(user_id)
     sales.clear_admin_state(user_id)
 
 

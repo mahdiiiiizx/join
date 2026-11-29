@@ -82,6 +82,8 @@ from telegram import (
     InlineKeyboardMarkup,
     Chat,
     User,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
 )
 from telegram.constants import ChatMemberStatus, ParseMode
 from telegram.error import BadRequest, Conflict, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
@@ -759,6 +761,80 @@ PENDING_ITEM_QUOTA: dict = {}  # user_id -> (item_id، آیا بلافاصله �
 PENDING_FAKE_MEMBERS: dict = {}  # user_id -> (item_id, "add" | "sub") (منتظر عدد تغییر ممبر الکی)
 PENDING_GROUP_SET: set = set()
 PENDING_DELETE_TIMER_SET: set = set()
+
+# ---------------------------------------------------------------------------
+# مسیر جدید افزودن: افزودن کانال/گروه یا ربات ← (ممبری | ساعتی) ← تعداد/مدت ← ثبت
+# ---------------------------------------------------------------------------
+BTN_TARIFF_MEMBERS = "👥 ممبری"
+BTN_TARIFF_HOURLY = "⏰ ساعتی"
+BTN_HOURS_24 = "⏰ 24 ساعته"
+BTN_HOURS_48 = "⏰ 48 ساعته"
+BTN_FLOW_BACK = "🔙 بازگشت"
+
+ADD_FLOW: dict = {}    # user_id -> {"target": "chat"|"bot", "step": "mode"|"members"|"hours"}
+ADD_TARIFF: dict = {}  # user_id -> {"mode": "members", "limit": int} | {"mode": "hours", "hours": int}
+
+
+def clear_add_flow(user_id: int) -> None:
+    ADD_FLOW.pop(user_id, None)
+    ADD_TARIFF.pop(user_id, None)
+
+
+def _tariff_mode_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(BTN_TARIFF_MEMBERS, style="primary"), KeyboardButton(BTN_TARIFF_HOURLY, style="success")],
+            [KeyboardButton(BTN_FLOW_BACK)],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder="نوع تعرفه را انتخاب کنید",
+    )
+
+
+def _tariff_hours_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(BTN_HOURS_24, style="primary"), KeyboardButton(BTN_HOURS_48, style="success")],
+            [KeyboardButton(BTN_FLOW_BACK)],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder="مدت جوین اجباری را انتخاب کنید",
+    )
+
+
+def _flow_back_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(BTN_FLOW_BACK)]],
+        resize_keyboard=True,
+        input_field_placeholder="یک عدد بفرستید",
+    )
+
+
+def _admin_kb():
+    import panel  # import تنبل (panel خودش bot را import می‌کند)
+
+    return panel.admin_panel_kb()
+
+
+def tariff_line(tariff: dict) -> str:
+    """خط تعرفه‌ی پایان پیام‌های ثبت: «هدف : 400 تا ممبر» یا «مدت جوین اجباری : 24 ساعت»."""
+    if tariff.get("mode") == "members":
+        return f"<b>هدف : {int(tariff['limit']):,} تا ممبر 🍻</b>"
+    return f"<b>مدت جوین اجباری : {int(tariff['hours'])} ساعت 🍻</b>"
+
+
+def item_tariff_text(item: dict) -> str:
+    """تعرفه‌ی آیتم برای انتهای صفحه‌ی مدیریت: «هدف 333 ممبر» یا «24 ساعته»."""
+    limit = item_member_limit(item)
+    if limit > 0:
+        return f"هدف {limit:,} ممبر"
+    if _parse_ts(item.get("expires_at")) is not None:
+        seconds = item.get("duration_seconds")
+        if seconds:
+            return f"{int(seconds) // 3600} ساعته"
+        return "ساعتی"
+    return "بدون تعرفه (نامحدود)"
+
 
 
 async def _delete_message_after(bot, chat_id: int, message_id: int, delay: float, user_id: Optional[int] = None) -> None:
@@ -1459,6 +1535,11 @@ async def owner_panel_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
     data = query.data
     await query.answer()
 
+    if data not in ("ch_add", "ch_add_bot"):
+        if user_id in ADD_FLOW:
+            # کیبورد انتخاب تعرفه باز بود؛ کیبورد اصلی پنل برگردانده می‌شود
+            await context.bot.send_message(chat_id=user_id, text="🏠", reply_markup=_admin_kb())
+        clear_add_flow(user_id)
     if not data.startswith("ch_time_"):
         PENDING_ITEM_TIME.pop(user_id, None)
     if not data.startswith("ch_quota_"):
@@ -1472,34 +1553,27 @@ async def owner_panel_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
     elif data == "menu_channels":
         await query.edit_message_text("مدیریت آیتم‌های جوین اجباری:", reply_markup=CHANNELS_MENU)
 
-    elif data == "ch_add":
-        PENDING_ITEM_ADD.add(user_id)
+    elif data in ("ch_add", "ch_add_bot"):
+        target = "bot" if data == "ch_add_bot" else "chat"
+        PENDING_ITEM_ADD.discard(user_id)
+        PENDING_BOT_ADD.discard(user_id)
+        ADD_TARIFF.pop(user_id, None)
+        ADD_FLOW[user_id] = {"target": target, "step": "mode"}
+        what = "ربات" if target == "bot" else "کانال/گروه"
         await query.edit_message_text(
-            "برای افزودن <b>کانال</b> یا <b>گروه</b> (ربات باید ادمین آن باشد)، یکی از راه‌های زیر:\n\n"
-            "۱) فوروارد یک پیام از آن کانال/گروه\n"
-            "۲) ارسال مستقیم یوزرنیم: <code>@channel_username</code>\n"
-            "۳) ارسال مستقیم لینک عمومی: <code>https://t.me/channel_username</code>\n"
-            "۴) ارسال مستقیم آیدی عددی (اگر ربات از قبل عضو/ادمین آن است): <code>-1001234567890</code>\n\n"
-            "برای کانال/گروه <b>خصوصی</b> که فقط لینک دعوت (+…) دارید، لطفاً فوروارد کنید؛ "
-            "یا اگر آیدی عددی را می‌دانید:\n"
-            "<code>-1001234567890 | https://t.me/+AbCdEfGhIj</code>\n\n"
-            "اگر لینک ندارید ولی ربات ادمین است، فقط یوزرنیم/آیدی/فوروارد کافیست؛ لینک خودکار ساخته می‌شود.",
+            f"➕ <b>افزودن {what}</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=back_kb("menu_channels"),
         )
-
-    elif data == "ch_add_bot":
-        PENDING_BOT_ADD.add(user_id)
-        await query.edit_message_text(
-            "یکی از این‌ها را ارسال کنید:\n\n"
-            "۱) یوزرنیم ربات: <code>@id_bot</code>\n"
-            "۲) لینک ربات: <code>https://t.me/id_bot</code>\n"
-            "۳) لینک دعوت با پارامتر استارت: <code>https://t.me/id_bot?start=ref123</code>\n\n"
-            "دکمه‌ی این ربات یک لینک مستقیم است و کاربر با زدن آن به پیوی ربات هدایت می‌شود "
-            "(دکمه‌ی Start با همان پارامتر آماده است). ورودش وقتی تایید می‌شود که «بررسی عضویت» را بزند. "
-            "نیازی به تغییر در ربات مقصد یا دیتابیس مشترک نیست.",
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=(
+                f"<b>نوع تعرفه‌ی {what} را انتخاب کنید:</b>\n\n"
+                "<blockquote>👥 <b>ممبری</b> ← تا رسیدن به تعداد ممبر مشخص\n"
+                "⏰ <b>ساعتی</b> ← تا پایان مدت (24 یا 48 ساعت)</blockquote>"
+            ),
             parse_mode=ParseMode.HTML,
-            reply_markup=back_kb("menu_channels"),
+            reply_markup=_tariff_mode_kb(),
         )
 
     elif data == "ch_list":
@@ -1521,14 +1595,15 @@ async def owner_panel_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await query.edit_message_text("این آیتم دیگر وجود ندارد.", reply_markup=back_kb("ch_list"))
         else:
             label = KIND_LABEL.get(item.get("kind", "channel"), "کانال")
-            text = (
-                f"مدیریت {label}: <b>{html.escape(item['title'])}</b>\n"
-                f"شناسه: <code>{item['chat_id']}</code>\n"
-                f"لینک: {item['invite_link']}\n"
-                f"وضعیت: {describe_item_schedule(item)}"
-            )
             count = await fetch_member_count(context.bot, item)
-            text += f"\nتعداد ورودی‌ها: {format_quota(item, count)}"
+            text = (
+                f"<b>مدیریت {label}:</b> «{html.escape(item['title'])}»\n\n"
+                f"<blockquote><b>شناسه:</b> <code>{item['chat_id']}</code>\n"
+                f"<b>لینک:</b> {item['invite_link']}\n"
+                f"<b>وضعیت:</b> {describe_item_schedule(item)}\n"
+                f"<b>تعداد ورودی‌ها:</b> {format_quota(item, count)}\n"
+                f"<b>تعرفه:</b> {item_tariff_text(item)}</blockquote>"
+            )
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=build_item_manage_keyboard(item, count))
 
     elif data.startswith("ch_editlink_"):
@@ -1688,26 +1763,68 @@ QUOTA_PROMPT = (
 )
 
 
-def added_message(kind: str, title: str) -> str:
-    """متن تأیید افزودن آیتم به جوین اجباری (HTML-safe)."""
+def added_message(kind: str, title: str, tariff: Optional[dict] = None) -> str:
+    """متن تأیید افزودن آیتم به جوین اجباری (HTML-safe). اگر تعرفه داده شود، در انتها می‌آید."""
     safe_title = html.escape(title)
+    extra = f"\n\n{tariff_line(tariff)}" if tariff else ""
     if kind == "channel":
         return (
-            "⚡️ <b>سیستم جوین اجباری فعال شد!</b>\n"
-            f"📢 کانال «{safe_title}» با موفقیت به لیست عضویت اجباری اضافه شد.\n"
-            "🔐 وضعیت: فعال 🔋"
+            "⚡️ <b>سیستم جوین اجباری فعال شد!</b>\n\n"
+            f"<blockquote>📢 <b>کانال «{safe_title}» با موفقیت به لیست عضویت اجباری اضافه شد.</b>\n"
+            "🔐 <b>وضعیت: فعال 🔋</b></blockquote>"
+            + extra
         )
     if kind == "group":
         return (
-            "گروه با موفقیت به جوین اجباری اضافه شد ! 🔒\n\n"
-            f"📌 نام گروه: «{safe_title}»\n\n"
-            "وضعیت جوین اجباری : فعال 🔋"
+            "<b>گروه با موفقیت به جوین اجباری اضافه شد ! 🔒</b>\n\n"
+            f"<blockquote>📌 <b>نام گروه: «{safe_title}»</b></blockquote>\n"
+            "<b>وضعیت جوین اجباری : فعال 🔋</b>"
+            + extra
         )
     return (
-        "🤖 <b>سیستم ربات با موفقیت فعال شد!</b>\n"
-        f"📡 ربات «{safe_title}» با موفقیت به سیستم جوین اجباری اضافه شد. 🔐\n"
-        "وضعیت: فعال 🔋"
+        "🤖 <b>سیستم ربات با موفقیت فعال شد!</b>\n\n"
+        f"<blockquote>📡 <b>ربات «{safe_title}» با موفقیت به سیستم جوین اجباری اضافه شد. 🔐</b></blockquote>\n"
+        "🔒 <b>وضعیت : فعال 🔋</b>"
+        + extra
     )
+
+
+async def apply_add_tariff(bot, user_id: int, item: dict) -> Optional[dict]:
+    """تعرفه‌ی انتخاب‌شده در مسیر جدید را روی آیتم تازه‌ثبت‌شده اعمال می‌کند.
+    خروجی: دیکشنری تعرفه در صورت موفقیت، وگرنه None (تعرفه‌ای انتخاب نشده بود یا ذخیره نشد)."""
+    tariff = ADD_TARIFF.pop(user_id, None)
+    ADD_FLOW.pop(user_id, None)
+    if not tariff:
+        return None
+    item_id = item["id"]
+    if tariff["mode"] == "members":
+        err = await set_item_expiry(item_id, None)  # بدون محدودیت زمانی؛ فقط تعرفه‌ی ممبر
+        if err:
+            logger.error("ثبت تعرفه‌ی ممبر ناموفق (expiry): %s", err)
+            return None
+        try:
+            if item.get("kind") == "bot":
+                baseline = await count_bot_starts(item["chat_id"])
+            else:
+                baseline = await bot.get_chat_member_count(item["chat_id"])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("گرفتن تعداد پایه‌ی ممبر ممکن نبود: %s", exc)
+            baseline = None
+        err = await set_item_quota(item_id, int(tariff["limit"]), baseline)
+        if err:
+            logger.error("ثبت تعرفه‌ی ممبر ناموفق: %s", err)
+            return None
+        return tariff
+    delta = timedelta(hours=int(tariff["hours"]))
+    err = await set_item_quota(item_id, 0, None)  # تعرفه‌ی ممبری قبلی (اگر بود) پاک و وضعیت ریست می‌شود
+    if err:
+        logger.error("ریست تعرفه‌ی ممبر ناموفق: %s", err)
+        return None
+    err = await set_item_expiry(item_id, datetime.now(timezone.utc) + delta, duration=delta)
+    if err:
+        logger.error("ثبت تعرفه‌ی ساعتی ناموفق: %s", err)
+        return None
+    return tariff
 
 
 def parse_member_limit(text: str) -> Optional[int]:
@@ -1770,6 +1887,121 @@ def parse_chat_ref(text: str):
     return None, None
 
 
+CHAT_ADD_PROMPT = (
+    "<b>کانال یا گروه را معرفی کنید</b> (ربات باید ادمین آن باشد)، یکی از راه‌های زیر:\n\n"
+    "<blockquote>۱) فوروارد یک پیام از آن کانال/گروه\n"
+    "۲) یوزرنیم: <code>@channel_username</code>\n"
+    "۳) لینک عمومی: <code>https://t.me/channel_username</code>\n"
+    "۴) آیدی عددی: <code>-1001234567890</code></blockquote>\n\n"
+    "برای کانال/گروه <b>خصوصی</b> که فقط لینک دعوت (+…) دارید، فوروارد کنید؛ "
+    "یا آیدی عددی را با لینک بفرستید:\n"
+    "<code>-1001234567890 | https://t.me/+AbCdEfGhIj</code>"
+)
+
+BOT_ADD_PROMPT = (
+    "<b>ربات را معرفی کنید</b>، یکی از این‌ها را ارسال کنید:\n\n"
+    "<blockquote>۱) یوزرنیم ربات: <code>@id_bot</code>\n"
+    "۲) لینک ربات: <code>https://t.me/id_bot</code>\n"
+    "۳) لینک با پارامتر استارت: <code>https://t.me/id_bot?start=ref123</code></blockquote>"
+)
+
+
+def _tariff_summary(tariff: dict) -> str:
+    if tariff["mode"] == "members":
+        return f"👥 ممبری | هدف: <b>{int(tariff['limit']):,}</b> ممبر"
+    return f"⏰ ساعتی | مدت: <b>{int(tariff['hours'])}</b> ساعت"
+
+
+async def _ask_add_target(message, user_id: int, target: str, tariff: dict) -> None:
+    """تعرفه تعیین شد؛ حالا از ادمین خود کانال/گروه/ربات را می‌خواهیم."""
+    ADD_FLOW[user_id] = {"target": target, "step": "target"}
+    ADD_TARIFF[user_id] = tariff
+    if target == "bot":
+        PENDING_BOT_ADD.add(user_id)
+        prompt = BOT_ADD_PROMPT
+    else:
+        PENDING_ITEM_ADD.add(user_id)
+        prompt = CHAT_ADD_PROMPT
+    await message.reply_text(
+        f"✅ <b>تعرفه ثبت شد</b>\n<blockquote>{_tariff_summary(tariff)}</blockquote>\n\n{prompt}",
+        parse_mode=ParseMode.HTML,
+        reply_markup=_admin_kb(),
+        disable_web_page_preview=True,
+    )
+
+
+async def handle_add_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """مراحل انتخاب تعرفه (ممبری/ساعتی) قبل از معرفی کانال/گروه/ربات. True = پیام مصرف شد."""
+    user_id = update.effective_user.id
+    flow = ADD_FLOW.get(user_id)
+    message = update.effective_message
+    if not flow or flow.get("step") == "target" or not message or not message.text:
+        return False
+    text = message.text.strip()
+    target, step = flow["target"], flow["step"]
+
+    if text == BTN_FLOW_BACK:
+        clear_add_flow(user_id)
+        await message.reply_text(
+            "<b>مدیریت آیتم‌های جوین اجباری:</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_admin_kb(),
+        )
+        await message.reply_text("👇", reply_markup=CHANNELS_MENU)
+        return True
+
+    if step == "mode":
+        if text == BTN_TARIFF_MEMBERS:
+            flow["step"] = "members"
+            await message.reply_text(
+                "👥 <b>تعداد ممبر مورد نیاز را بفرستید.</b>\n\n"
+                "<blockquote>مثلاً <code>100</code>\n"
+                "وقتی همین تعداد کاربر جدید عضو شوند، جوین اجباری خودکار تمام می‌شود.</blockquote>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_flow_back_kb(),
+            )
+        elif text == BTN_TARIFF_HOURLY:
+            flow["step"] = "hours"
+            await message.reply_text(
+                "⏰ <b>مدت جوین اجباری را انتخاب کنید:</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_tariff_hours_kb(),
+            )
+        else:
+            await message.reply_text(
+                "<b>لطفاً یکی از دکمه‌های پایین را بزنید 👇</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_tariff_mode_kb(),
+            )
+        return True
+
+    if step == "members":
+        limit = parse_member_limit(text)
+        if limit is None or limit <= 0:
+            await message.reply_text(
+                "❌ <b>عدد نامعتبر است.</b> یک عدد صحیح مثبت بفرستید (مثلاً <code>100</code>).",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_flow_back_kb(),
+            )
+            return True
+        await _ask_add_target(message, user_id, target, {"mode": "members", "limit": limit})
+        return True
+
+    if step == "hours":
+        hours = 24 if text == BTN_HOURS_24 else 48 if text == BTN_HOURS_48 else None
+        if hours is None:
+            await message.reply_text(
+                "<b>لطفاً یکی از دکمه‌های پایین را بزنید 👇</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_tariff_hours_kb(),
+            )
+            return True
+        await _ask_add_target(message, user_id, target, {"mode": "hours", "hours": hours})
+        return True
+
+    return False
+
+
 async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """پیام‌های متنی ادمین در پیوی که برای مراحل pending استفاده می‌شوند."""
     user = update.effective_user
@@ -1779,6 +2011,10 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     user_id = user.id
+
+    # مسیر جدید افزودن: انتخاب ممبری/ساعتی
+    if await handle_add_flow(update, context):
+        return
 
     # حالت: ثبت گروه
     if user_id in PENDING_GROUP_SET:
@@ -1864,7 +2100,22 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
                 )
                 return
             added = await get_item_by_chat_id(str(chat_full.id))
-            if added:
+            if added and user_id in ADD_TARIFF:
+                tariff = await apply_add_tariff(context.bot, user_id, added)
+                if tariff:
+                    await message.reply_text(
+                        added_message(kind, chat_full.title, tariff),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=_admin_kb(),
+                    )
+                else:
+                    await message.reply_text(
+                        added_message(kind, chat_full.title)
+                        + "\n\n⚠️ <b>تعرفه ذخیره نشد.</b> از صفحه‌ی مدیریت آیتم دوباره ثبتش کنید.",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=_admin_kb(),
+                    )
+            elif added:
                 PENDING_ITEM_QUOTA[user_id] = (added["id"], True)
                 await message.reply_text(
                     added_message(kind, chat_full.title) + "\n\n"
@@ -1979,7 +2230,20 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return
         added = await get_item_by_chat_id(username)
-        if added:
+        if added and user_id in ADD_TARIFF:
+            tariff = await apply_add_tariff(context.bot, user_id, added)
+            note = (
+                ""
+                if tariff
+                else "\n\n⚠️ <b>تعرفه ذخیره نشد.</b> از صفحه‌ی مدیریت آیتم دوباره ثبتش کنید."
+            )
+            await message.reply_text(
+                added_message("bot", title, tariff) + note,
+                parse_mode=ParseMode.HTML,
+                reply_markup=_admin_kb(),
+                disable_web_page_preview=True,
+            )
+        elif added:
             PENDING_ITEM_QUOTA[user_id] = (added["id"], True)
             await message.reply_text(
                 added_message("bot", title) + "\n\n"
