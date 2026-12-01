@@ -3,7 +3,7 @@
 ربات جوین اجباری تلگرام
 نیازمندی‌ها: python-telegram-bot==22.8  (پایتون 3.10+)
 دیتابیس: Supabase (Postgres)
-نصب: pip install -r requirements.txt
+نصب: pip instajkll -r requirements.txt
 
 ساختار:
 - فقط در یک گروه کار می‌کند (گروهی که ادمین تنظیم می‌کند)
