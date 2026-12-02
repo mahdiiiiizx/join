@@ -86,3 +86,17 @@ create table if not exists sale_payments (
     reviewed_by bigint
 );
 create index if not exists sale_pay_res on sale_payments (reservation_id);
+
+-- ===================== لیست خرید‌ها (مستقل از جوین اجباری) =====================
+
+create table if not exists shopping_entries (
+    id bigint generated always as identity primary key,
+    start_day integer not null,
+    end_day integer not null,
+    jalali_month integer not null,
+    jalali_year integer not null,
+    group_link text not null,
+    group_name text not null,
+    owner_id text not null,
+    created_at timestamptz not null default now()
+);

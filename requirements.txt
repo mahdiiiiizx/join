@@ -5,3 +5,4 @@ fonttools>=4.50.0
 arabic-reshaper>=3.0.0
 python-bidi>=0.6.0
 regex>=2024.5.15
+jdatetime>=5.0.0

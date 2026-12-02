@@ -3,7 +3,7 @@
 ربات جوین اجباری تلگرام
 نیازمندی‌ها: python-telegram-bot==22.8  (پایتون 3.10+)
 دیتابیس: Supabase (Postgres)
-نصب: pip instajkll -r requirements.txt
+نصب: pip install -r requirements.txt
 
 ساختار:
 - فقط در یک گروه کار می‌کند (گروهی که ادمین تنظیم می‌کند)
@@ -63,6 +63,7 @@
 """
 
 import asyncio
+import concurrent.futures
 import html
 import io
 import logging
@@ -115,6 +116,12 @@ ADMIN_IDS = {601668306, 8977934490, 7020087811}
 
 REPORT_RECIPIENT_IDS = set(ADMIN_IDS)       # گزارش تصویری برای این آیتم‌ها (ادمین‌های ربات) ارسال می‌شود
 BACKGROUND_INTERVAL_SECONDS = 30            # فاصله‌ی بررسی آیتم‌های تمام‌شده برای ارسال گزارش
+
+# ساخت تصویر گزارش، CPU-bound است (PIL + شکل‌دهی فارسی/عربی + بلر). روی asyncio.to_thread
+# اجرا می‌شد که از همان ترد-پول پیش‌فرض event loop استفاده می‌کند و چون پایتون GIL دارد،
+# کار سنگین پردازشی در آن ترد، حلقه‌ی اصلی asyncio (حذف پیام‌ها، چک عضویت و...) را هم کند می‌کند.
+# با ProcessPoolExecutor این کار کاملاً از GIL اصلی جدا می‌شود.
+_IMAGE_EXECUTOR = concurrent.futures.ProcessPoolExecutor(max_workers=2)
 
 DEFAULT_WARN_TEXT = "<b>کاربر {mention}\nبرای ارسال پیام باید در موارد زیر عضو شوید:</b>"
 DEFAULT_JOINED_TEXT = "<b>کاربر {mention} در همه‌ی موارد عضو شد ✅</b>"
@@ -1405,7 +1412,10 @@ async def build_item_report_png(bot, item: dict) -> bytes:
             pass
         after = max(raw_after + fake, 0) if isinstance(raw_after, int) else None
 
-    return await asyncio.to_thread(report_image.render_report, name, photo_bytes, joined, before, after)
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _IMAGE_EXECUTOR, report_image.render_report, name, photo_bytes, joined, before, after
+    )
 
 
 REPORT_KIND_LINE = {"group": "🚀 گروه شما", "channel": "📢 کانال شما", "bot": "🤖 ربات شما"}
@@ -1494,9 +1504,21 @@ async def send_item_report(bot, item: dict, reason: str = "expired", claim: bool
 async def _sweep_finished_items(bot) -> None:
     """آیتم‌هایی که جوین اجباری‌شان تمام شده (تعرفه یا زمان) و هنوز گزارش تصویری نگرفته‌اند."""
     await list_items()  # اجرای بررسی تعرفه‌ها
-    for item in await list_all_items():
-        if item_is_expired(item) and not item.get("report_sent"):
-            await send_item_report(bot, item, reason=_item_end_reason(item))
+    pending = [
+        item for item in await list_all_items()
+        if item_is_expired(item) and not item.get("report_sent")
+    ]
+    if not pending:
+        return
+    # قبلاً به‌صورت ترتیبی (await در حلقه) اجرا می‌شد: اگر چند آیتم هم‌زمان تمام می‌شدند،
+    # ساخت تصویرِ آیتم اول کل بچ را عقب می‌انداخت. حالا موازی اجرا می‌شود.
+    results = await asyncio.gather(
+        *[send_item_report(bot, item, reason=_item_end_reason(item)) for item in pending],
+        return_exceptions=True,
+    )
+    for item, res in zip(pending, results):
+        if isinstance(res, Exception):
+            logger.error("ارسال گزارش «%s» با خطا مواجه شد: %s", item.get("title"), res, exc_info=res)
 
 
 # هوک‌هایی که ماژول‌های دیگر (فروش خودکار) ثبت می‌کنند
@@ -2462,6 +2484,7 @@ async def _on_post_shutdown(application: Application) -> None:
             await hook()
         except Exception as exc:  # noqa: BLE001
             logger.error("خطا در هوک خاموشی: %s", exc, exc_info=exc)
+    _IMAGE_EXECUTOR.shutdown(wait=False, cancel_futures=True)
 
 
 def main() -> None:

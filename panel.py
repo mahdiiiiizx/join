@@ -35,6 +35,7 @@ from telegram.ext import (
 
 import bot as core
 import sales
+import shoplist
 
 logger = logging.getLogger("forcejoin_bot.panel")
 
@@ -50,7 +51,7 @@ def admin_panel_kb() -> ReplyKeyboardMarkup:
         [
             [KeyboardButton(BTN_ITEMS, style="primary"), KeyboardButton(BTN_SETTINGS, style="primary")],
             [KeyboardButton(BTN_GROUP, style="primary"), KeyboardButton(BTN_AVG, style="success")],
-            [KeyboardButton(BTN_STATUS, style="success")],
+            [KeyboardButton(BTN_STATUS, style="success"), KeyboardButton(shoplist.BTN_SHOPLIST, style="primary")],
         ],
         resize_keyboard=True,
         is_persistent=True,
@@ -82,6 +83,7 @@ def clear_admin_pending(user_id: int) -> None:
     core.PENDING_DELETE_TIMER_SET.discard(user_id)
     core.clear_add_flow(user_id)
     sales.clear_admin_state(user_id)
+    shoplist.clear_flow(user_id)
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +245,7 @@ ACTIONS = {
     BTN_GROUP: on_group,
     BTN_AVG: on_avg,
     BTN_STATUS: on_status,
+    shoplist.BTN_SHOPLIST: shoplist.on_menu,
 }
 
 
@@ -262,6 +265,8 @@ async def private_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await action(update, context)
         return
 
+    if await shoplist.handle_message(update, context):
+        return
     if await sales.admin_sale_message(update, context):
         return
     await core.owner_private_message(update, context)
@@ -313,6 +318,7 @@ def register(application: Application) -> None:
     add(CallbackQueryHandler(core.on_check_membership, pattern=r"^check_membership(_\d+)?$"))
     add(CallbackQueryHandler(sales.sale_callback, pattern=r"^sale_"))
     add(CallbackQueryHandler(st_callback, pattern=r"^st_"))
+    add(CallbackQueryHandler(shoplist.callback, pattern=r"^shop_"))
     add(CallbackQueryHandler(core.owner_panel_router, pattern="^(menu_|ch_|txt_)"))
 
     add(MessageHandler(filters.ChatType.GROUPS & ~filters.StatusUpdate.ALL, core.on_group_message))
@@ -321,3 +327,4 @@ def register(application: Application) -> None:
     core.STARTUP_HOOKS.append(sales.on_startup)
     core.SHUTDOWN_HOOKS.append(sales.on_shutdown)
     core.BACKGROUND_HOOKS.append(sales.sweep)
+    core.BACKGROUND_HOOKS.append(shoplist.sweep)

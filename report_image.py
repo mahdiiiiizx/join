@@ -79,8 +79,12 @@ def _font(path: str, size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(path, size, layout_engine=ImageFont.Layout.BASIC)
 
 
-def _available_text_fonts() -> list:
-    return [p for p in TEXT_FONT_FILES if os.path.exists(p)]
+# فقط یک بار موقع import چک می‌شود؛ قبلاً هر کاراکتر یک os.path.exists روی ۸ مسیر می‌زد
+_AVAILABLE_TEXT_FONTS = tuple(p for p in TEXT_FONT_FILES if os.path.exists(p))
+
+
+def _available_text_fonts() -> tuple:
+    return _AVAILABLE_TEXT_FONTS
 
 
 def _pick_font(cluster: str) -> Optional[str]:
@@ -252,15 +256,23 @@ def _glow_number(img: Image.Image, text: str, center: tuple, max_w: int, max_h: 
     x = cx - (l + r) / 2
     baseline = cy - (t + b) / 2
 
-    glow = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    ImageDraw.Draw(glow).text((x, baseline), text, font=font, fill=GREEN + (255,), anchor="ls")
+    # به‌جای بلر کردن کل بوم ۱۲۵۴×۱۲۵۴ (که کندی اصلی ساخت تصویر بود)، فقط یک پچ کوچک
+    # دور متن می‌سازیم و بلر را روی همان پچ انجام می‌دهیم؛ نتیجه‌ی بصری یکسان، هزینه‌ی چندین برابر کمتر.
+    pad = 44  # >= ۳ برابر شعاع بلر تا درخشش بریده نشود
+    patch_w, patch_h = int(r - l) + pad * 2, int(b - t) + pad * 2
+    local_x, local_baseline = pad - l, pad - t
+    dest = (int(x + l) - pad, int(baseline + t) - pad)
+
+    glow = Image.new("RGBA", (patch_w, patch_h), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).text((local_x, local_baseline), text, font=font, fill=GREEN + (255,), anchor="ls")
     blurred = glow.filter(ImageFilter.GaussianBlur(14))
-    img.alpha_composite(blurred)
-    img.alpha_composite(blurred)
-    top = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    ImageDraw.Draw(top).text((x, baseline), text, font=font, fill=GREEN + (255,), anchor="ls",
+    img.paste(blurred, dest, blurred)
+    img.paste(blurred, dest, blurred)
+
+    top = Image.new("RGBA", (patch_w, patch_h), (0, 0, 0, 0))
+    ImageDraw.Draw(top).text((local_x, local_baseline), text, font=font, fill=GREEN + (255,), anchor="ls",
                              stroke_width=2, stroke_fill=(12, 70, 30, 255))
-    img.alpha_composite(top)
+    img.paste(top, dest, top)
 
 
 def render_report(
@@ -309,5 +321,7 @@ def render_report(
     _glow_number(img, f"+{joined:,}", (FRAME_CENTERS_X[1], JOINED_CENTER_Y), JOINED_MAX_WIDTH, JOINED_MAX_HEIGHT)
 
     out = io.BytesIO()
-    img.convert("RGB").save(out, format="PNG", optimize=True)
+    # optimize=True چندین‌بار فشرده‌سازی را با استراتژی‌های مختلف امتحان می‌کند تا چند کیلوبایت
+    # کوچک‌تر شود؛ برای عکسی که فقط در تلگرام آپلود می‌شود ارزشش را ندارد و خودش کندترین بخش رندر بود.
+    img.convert("RGB").save(out, format="PNG", compress_level=1)
     return out.getvalue()
