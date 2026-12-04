@@ -3,7 +3,15 @@
 هیچ چک عضویتی، هیچ گروهی، هیچ چیز خودکاری اینجا نیست — فقط یک یادداشتِ
 تاریخ‌دار که خودِ ادمین دستی ثبت می‌کند (بازه‌ی روز، لینک گروه، اسم گروه، آیدی).
 
-جریان افزودن: تاریخ (روز شروع/پایان از ماه جاری شمسی) → لینک گروه → آیدی مالک → اسم گروه → پیام نهایی.
+جریان افزودن: تاریخ (روز شروع/پایان از ماه جاری شمسی) → لینک گروه → آیدی مالک
+→ (تلاش خودکار برای گرفتن اسم گروه از روی لینک؛ اگر نشد، از ادمین پرسیده می‌شود) → پیام نهایی.
+
+در لیست:
+  • آیتم‌ها بر اساس نزدیک‌بودنِ تاریخ (روز شروع، سپس روز پایان) مرتب می‌شوند.
+  • اگر چند آیتم دقیقاً همان بازه‌ی تاریخ را داشته باشند، همه زیر یک دکمه‌ی
+    مشترک جمع می‌شوند و هرکدام به‌صورت یک نقل‌قول (blockquote) جدا نمایش داده می‌شود.
+  • کنار هر دکمه‌ی تاریخ، یک دکمه‌ی حذف (🗑) هم هست که همان بازه را پاک می‌کند.
+
 هر دکمه‌ی ثبت‌شده در لیست، رنگش بر اساس گذشته/حال/آینده‌بودنِ بازه (نسبت به امروزِ شمسی) است
 و بعد از ۳۰ روز از ساخت، خودکار حذف می‌شود (فقط حذف خودِ دکمه؛ ربطی به جوین اجباری ندارد).
 """
@@ -13,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -73,14 +82,6 @@ async def _list_entries() -> list:
     return await asyncio.to_thread(core._safe_db, _run, [])
 
 
-async def _get_entry(entry_id: int) -> Optional[dict]:
-    def _run():
-        res = core.supabase.table("shopping_entries").select("*").eq("id", entry_id).execute()
-        return res.data[0] if res.data else None
-
-    return await asyncio.to_thread(core._safe_db, _run, None)
-
-
 async def _delete_entry(entry_id: int) -> None:
     await asyncio.to_thread(
         core._safe_db, lambda: core.supabase.table("shopping_entries").delete().eq("id", entry_id).execute()
@@ -100,16 +101,56 @@ async def sweep(bot) -> None:  # نام و امضا مطابق core.BACKGROUND_H
 
 
 # ---------------------------------------------------------------------------
+# گروه‌بندی و ترتیب بر اساس تاریخ
+# ---------------------------------------------------------------------------
+
+DateKey = tuple[int, int, int, int]  # (year, month, start_day, end_day)
+
+
+def _entry_date_key(entry: dict) -> DateKey:
+    return (entry["jalali_year"], entry["jalali_month"], entry["start_day"], entry["end_day"])
+
+
+def _group_entries(entries: list) -> list[tuple[DateKey, list]]:
+    """آیتم‌هایی با بازه‌ی یکسان را کنار هم می‌گذارد و بر اساس نزدیک‌ترین تاریخ مرتب می‌کند."""
+    groups: dict[DateKey, list] = {}
+    for e in entries:
+        groups.setdefault(_entry_date_key(e), []).append(e)
+    return sorted(groups.items(), key=lambda kv: kv[0])
+
+
+async def _get_group(key: DateKey) -> list:
+    entries = await _list_entries()
+    return [e for e in entries if _entry_date_key(e) == key]
+
+
+def _key_to_cb(key: DateKey) -> str:
+    return "_".join(str(x) for x in key)
+
+
+def _cb_to_key(raw: str) -> Optional[DateKey]:
+    try:
+        parts = [int(x) for x in raw.split("_")]
+        if len(parts) != 4:
+            return None
+        return (parts[0], parts[1], parts[2], parts[3])
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------------------
 # نمایش
 # ---------------------------------------------------------------------------
 
 
-def entry_label(entry: dict) -> str:
-    m = _month_name(entry["jalali_month"])
-    return f"{entry['start_day']} {m}_{entry['end_day']}{m}"
+def group_label(key: DateKey) -> str:
+    _year, month, start_day, end_day = key
+    m = _month_name(month)
+    return f"{start_day} {m} تا {end_day} {m} ✅️🫶🔒"
 
 
 def entry_text(entry: dict) -> str:
+    """متنِ یک آیتمِ تکی (برای پیام تاییدِ ثبت)."""
     m = _month_name(entry["jalali_month"])
     return (
         f"<b>{entry['start_day']} {m} تا {entry['end_day']} {m} ✅️🫶🔒</b>\n\n"
@@ -119,12 +160,24 @@ def entry_text(entry: dict) -> str:
     )
 
 
-def entry_style(entry: dict) -> str:
+def group_text(key: DateKey, group: list) -> str:
+    """متنِ یک بازه، با یک نقل‌قولِ جدا برای هر گروهِ ثبت‌شده در همان بازه."""
+    blocks = [
+        f"<blockquote><b>لینک گروه :</b> {html.escape(e['group_link'])}\n\n"
+        f"<b>اسم گروه :</b> {html.escape(e['group_name'])}\n\n"
+        f"<b>آیدی کاربر :</b>\n{html.escape(e['owner_id'])}</blockquote>"
+        for e in group
+    ]
+    return f"<b>{group_label(key)}</b>\n\n" + "\n\n".join(blocks)
+
+
+def _style_for_key(key: DateKey) -> str:
     """گذشته: قرمز (danger)، حال: آبی (primary)، آینده: سبز (success)."""
+    year, month, start_day, end_day = key
     today = _today_jalali()
     try:
-        start = jdatetime.date(entry["jalali_year"], entry["jalali_month"], entry["start_day"])
-        end = jdatetime.date(entry["jalali_year"], entry["jalali_month"], entry["end_day"])
+        start = jdatetime.date(year, month, start_day)
+        end = jdatetime.date(year, month, end_day)
     except ValueError:
         return "primary"
     if today > end:
@@ -145,10 +198,15 @@ def menu_kb() -> InlineKeyboardMarkup:
 
 
 def list_kb(entries: list) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(entry_label(e), callback_data=f"shop_view_{e['id']}", style=entry_style(e))]
-        for e in entries
-    ]
+    rows = []
+    for key, group in _group_entries(entries):
+        cb = _key_to_cb(key)
+        rows.append(
+            [
+                InlineKeyboardButton(group_label(key), callback_data=f"shop_view_{cb}", style=_style_for_key(key)),
+                InlineKeyboardButton("🗑", callback_data=f"shop_del_{cb}", style="danger"),
+            ]
+        )
     rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data="shop_menu")])
     return InlineKeyboardMarkup(rows)
 
@@ -167,6 +225,56 @@ async def on_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
         "🛍 <b>لیست خرید‌ها</b>", parse_mode=ParseMode.HTML, reply_markup=menu_kb()
     )
+
+
+# ---------------------------------------------------------------------------
+# گرفتن خودکارِ اسم گروه از روی لینک
+# ---------------------------------------------------------------------------
+
+_USERNAME_RE = re.compile(r"(?:https?://)?t\.me/(?:@)?([A-Za-z][A-Za-z0-9_]{3,31})/?$")
+
+
+def _extract_username(link: str) -> Optional[str]:
+    link = link.strip()
+    m = _USERNAME_RE.match(link)
+    if m:
+        return m.group(1)
+    if link.startswith("@") and len(link) > 1:
+        return link[1:]
+    return None
+
+
+async def _auto_group_name(bot, link: str) -> Optional[str]:
+    """با استفاده از لینک، اسم گروه را خودکار از تلگرام می‌گیرد. اگر نشد None برمی‌گرداند."""
+    username = _extract_username(link)
+    if not username:
+        return None
+    try:
+        chat = await bot.get_chat(f"@{username}")
+    except Exception as exc:  # noqa: BLE001
+        logger.info("گرفتن خودکار اسم گروه ناموفق بود (%s): %s", link, exc)
+        return None
+    name = getattr(chat, "title", None) or getattr(chat, "full_name", None) or getattr(chat, "first_name", None)
+    return name
+
+
+async def _finalize_entry(message, flow: dict, group_name: str) -> None:
+    entry = {
+        "start_day": flow["start_day"],
+        "end_day": flow["end_day"],
+        "jalali_month": flow["jalali_month"],
+        "jalali_year": flow["jalali_year"],
+        "group_link": flow["group_link"],
+        "owner_id": flow["owner_id"],
+        "group_name": group_name,
+    }
+    err = await _add_entry(entry)
+    if err:
+        await message.reply_text(
+            f"❌ ذخیره نشد:\n<code>{html.escape(err[:200])}</code>", parse_mode=ParseMode.HTML
+        )
+        return
+    await message.reply_text(entry_text(entry), parse_mode=ParseMode.HTML, reply_markup=core._admin_kb())
 
 
 # ---------------------------------------------------------------------------
@@ -210,18 +318,31 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
 
     elif data.startswith("shop_view_"):
-        entry_id = int(data.split("_")[-1])
-        entry = await _get_entry(entry_id)
-        if not entry:
+        key = _cb_to_key(data[len("shop_view_"):])
+        group = await _get_group(key) if key else []
+        if not group:
             await query.edit_message_text("این مورد دیگر وجود ندارد.", reply_markup=back_kb("shop_list"))
             return
         await query.edit_message_text(
-            entry_text(entry), parse_mode=ParseMode.HTML, reply_markup=back_kb("shop_list")
+            group_text(key, group), parse_mode=ParseMode.HTML, reply_markup=back_kb("shop_list")
         )
+
+    elif data.startswith("shop_del_"):
+        key = _cb_to_key(data[len("shop_del_"):])
+        group = await _get_group(key) if key else []
+        for e in group:
+            await _delete_entry(e["id"])
+        entries = await _list_entries()
+        if not entries:
+            await query.edit_message_text("🗑 حذف شد.\n\nهیچ موردی ثبت نشده است.", reply_markup=back_kb("shop_menu"))
+        else:
+            await query.edit_message_text(
+                "🗑 حذف شد.\n\nیکی از موارد زیر را انتخاب کنید:", reply_markup=list_kb(entries)
+            )
 
 
 # ---------------------------------------------------------------------------
-# مراحل متنیِ افزودن (تاریخ → لینک → آیدی → اسم)
+# مراحل متنیِ افزودن (تاریخ → لینک → آیدی → [اسم خودکار یا دستی])
 # ---------------------------------------------------------------------------
 
 
@@ -277,32 +398,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     if step == "owner":
         flow["owner_id"] = text
+        auto_name = await _auto_group_name(context.bot, flow["group_link"])
+        if auto_name:
+            clear_flow(user_id)
+            await _finalize_entry(message, flow, auto_name)
+            return True
+        # اسم خودکار پیدا نشد (مثلاً لینک دعوت خصوصی بود) — از ادمین بپرس.
         flow["step"] = "name"
         await message.reply_text(
-            "✏️ <b>اسم گروه را بفرست.</b>",
+            "✏️ <b>اسم گروه خودکار پیدا نشد؛ لطفاً خودت اسم گروه را بفرست.</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=back_kb("shop_menu"),
         )
         return True
 
     if step == "name":
-        entry = {
-            "start_day": flow["start_day"],
-            "end_day": flow["end_day"],
-            "jalali_month": flow["jalali_month"],
-            "jalali_year": flow["jalali_year"],
-            "group_link": flow["group_link"],
-            "owner_id": flow["owner_id"],
-            "group_name": text,
-        }
+        group_name = text
         clear_flow(user_id)
-        err = await _add_entry(entry)
-        if err:
-            await message.reply_text(
-                f"❌ ذخیره نشد:\n<code>{html.escape(err[:200])}</code>", parse_mode=ParseMode.HTML
-            )
-            return True
-        await message.reply_text(entry_text(entry), parse_mode=ParseMode.HTML, reply_markup=core._admin_kb())
+        await _finalize_entry(message, flow, group_name)
         return True
 
     return False
